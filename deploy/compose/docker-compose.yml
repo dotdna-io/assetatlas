@@ -412,7 +412,10 @@ services:
 
   # Nginx Reverse Proxy (HTTPS termination, routing)
   nginx:
-    image: ${NGINX_IMAGE:-docker.io/library/nginx:1.27-alpine}
+    # Pinned to the patch release on purpose: it is the security floor. Check
+    # https://nginx.org/en/security_advisories.html before moving it, and move
+    # VENDOR_IMAGES in deploy/build/build-offline.sh with it.
+    image: ${NGINX_IMAGE:-docker.io/library/nginx:1.30.8-alpine}
     container_name: assetatlas-nginx
     restart: unless-stopped
     logging: *default-logging

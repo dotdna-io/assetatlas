@@ -200,7 +200,7 @@ fi
 # not change the tarballs: `docker save` writes the FAMILIAR name into RepoTags
 # either way, and `podman load` normalises that back to docker.io/... — which is
 # exactly what the compose defaults now say.
-VENDOR_IMAGES="docker.io/timescale/timescaledb:2.17.2-pg16 docker.io/library/redis:7.4-alpine docker.io/library/nginx:1.27-alpine docker.io/prom/prometheus:v2.55.1"
+VENDOR_IMAGES="docker.io/timescale/timescaledb:2.17.2-pg16 docker.io/library/redis:7.4-alpine docker.io/library/nginx:1.30.8-alpine docker.io/prom/prometheus:v2.55.1"
 echo "Pulling + saving vendor images..."
 for img in $VENDOR_IMAGES; do
     if [ "${SKIP_VENDOR_PULL:-0}" != "1" ]; then

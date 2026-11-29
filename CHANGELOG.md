@@ -8,6 +8,17 @@ number within that week. See [CONTRIBUTING.md](CONTRIBUTING.md#versioning).
 Release notes for each version are also on the
 [Releases](https://github.com/dotdna-io/assetatlas/releases) page.
 
+## 2026.48.1 — 2026-11-29
+
+### Security
+- The bundled nginx reverse proxy is updated to version 1.30.8, which fixes
+  the HTTP/2 memory corruption vulnerability CVE-2026-123007 that could be
+  reached without authentication, along with other published nginx security
+  issues including CVE-2026-132779; all installations should update.
+- An installation that sets `NGINX_IMAGE` in its environment file keeps the
+  image named there, so remove or update that setting to receive the fixed
+  version.
+
 ## 2026.47.3 — 2026-11-18
 
 ### Fixed
