@@ -8,6 +8,18 @@ number within that week. See [CONTRIBUTING.md](CONTRIBUTING.md#versioning).
 Release notes for each version are also on the
 [Releases](https://github.com/dotdna-io/assetatlas/releases) page.
 
+## 2026.49.1 — 2026-11-30
+
+### Improved
+- The bundled database is updated to PostgreSQL 16.16 with TimescaleDB 2.32.1, replacing PostgreSQL 16.6 with TimescaleDB 2.17.2.
+- An update that moves the database to a newer TimescaleDB now upgrades the extension in every database that uses it before the application services start, and only when an upgrade is needed.
+- Rolling back an update that upgraded TimescaleDB rebuilds the database on the previous version from the backup taken before the update, and keeps the replaced database directory beside the data directory, named with a timestamp, until you remove it.
+- An update warns when the environment file sets `DB_IMAGE`, because that setting keeps the database on the image it names instead of the one shipped with the release.
+- Database backups taken before this update can only be restored on the previous database version, so take a fresh backup once the update has completed.
+
+### Security
+- The bundled database moves to PostgreSQL 16.16, which includes the security fixes published in the PostgreSQL 16 maintenance releases since 16.6.
+
 ## 2026.48.1 — 2026-11-29
 
 ### Security

@@ -44,6 +44,17 @@ _SNAPSHOT_TREES=(docker/nginx/conf.d)
 # version-pinned in compose so we don't retag them — restoring the compose file is enough.
 _ROLLBACK_IMAGES=(assetatlas-api assetatlas-ui assetatlas-mcp assetatlas-scheduler)
 
+# One-way database step (see db_extension.sh). Both files live INSIDE the snapshot
+# dir, so prune_snapshots retires them with the snapshot they describe and a
+# snapshot taken by an older release simply has neither.
+#   db-extension-updated  written by timescaledb_update_extensions before its first
+#                         ALTER EXTENSION: from then on the pre-update DB image can
+#                         no longer open the data directory.
+#   db-image              line 1 image id, line 2 image ref of the DB container as
+#                         it ran BEFORE the update — what a rollback must bring back.
+DB_EXT_MARKER_NAME=db-extension-updated
+DB_IMAGE_RECORD_NAME=db-image
+
 # snapshot_state <tag> : capture current state under $SNAPSHOT_DIR/<tag>/
 snapshot_state() {
     local tag=$1
@@ -72,6 +83,12 @@ snapshot_state() {
         for img in "${_ROLLBACK_IMAGES[@]}"; do
             $RUNTIME tag "localhost/$img:latest" "localhost/$img:rollback-from-$tag" 2>/dev/null || true
         done
+    fi
+    # The DB image as it runs NOW, for a rollback that has to bring it back after the
+    # extension update (see rollback_db_image_preflight). Vendor images are not
+    # retagged above, so without this record the id is not recoverable.
+    if [ -n "${RUNTIME:-}" ]; then
+        record_db_image "$dst"
     fi
     # Pre-update container health baseline (#1211). It belongs in the snapshot
     # because it IS pre-update state: it is what the update's health window AND the
@@ -162,6 +179,107 @@ verify_rollback_images() {
         log_error "App image tags were NOT restored to their pre-update ids ($checked checked against snapshot $tag)."
     fi
     return "$rc"
+}
+
+# record_db_image <snapshot_dir>
+# Writes <snapshot_dir>/db-image (id, then ref) from the running DB container.
+# Best effort like the retag above: a host with no running DB container simply gets
+# no record, and rollback_db_image_preflight says so rather than guessing.
+record_db_image() {
+    local dst=$1 id="" ref=""
+    id=$($RUNTIME inspect assetatlas-db --format '{{.Image}}' 2>/dev/null) || id=""
+    ref=$($RUNTIME inspect assetatlas-db --format '{{.Config.Image}}' 2>/dev/null) || ref=""
+    if [ -n "$id" ] && [ -n "$ref" ]; then
+        printf '%s\n%s\n' "$id" "$ref" > "$dst/$DB_IMAGE_RECORD_NAME" || true
+    fi
+    return 0
+}
+
+# rollback_db_needs_fresh_cluster <tag>
+# True when the update that took snapshot <tag> ran the one-way extension update.
+# Only then is the data directory unusable by the pre-update DB image; every other
+# failure rolls back exactly as it always did.
+rollback_db_needs_fresh_cluster() {
+    [ -f "$SNAPSHOT_DIR/$1/$DB_EXT_MARKER_NAME" ]
+}
+
+# rollback_db_image_preflight <tag>
+# Run BEFORE the stack is torn down or anything is moved: the fresh-cluster
+# rollback needs the pre-update DB image, and finding out it is gone after the
+# data directory was set aside would leave a stack that cannot start. Returns 1
+# with nothing touched when the image can be neither found nor pulled. A snapshot
+# with no record cannot be checked — that is warned about, not failed on.
+rollback_db_image_preflight() {
+    local tag=$1 rec="$SNAPSHOT_DIR/$1/$DB_IMAGE_RECORD_NAME" id ref
+    : "${RUNTIME:?rollback_db_image_preflight: RUNTIME must be set}"
+    if [ ! -f "$rec" ]; then
+        log_warn "Snapshot $tag recorded no DB image, so its presence cannot be checked before the rollback starts."
+        return 0
+    fi
+    id=$(sed -n 1p "$rec")
+    ref=$(sed -n 2p "$rec")
+    if $RUNTIME image inspect "$id" >/dev/null 2>&1; then
+        return 0
+    fi
+    log_warn "The pre-update DB image $ref ($id) is not in local storage; trying to pull it..."
+    if timeout 120 $RUNTIME pull "$ref" >/dev/null 2>&1 && $RUNTIME image inspect "$ref" >/dev/null 2>&1; then
+        log_ok "Pulled $ref."
+        return 0
+    fi
+    log_error "The rollback cannot proceed: the pre-update database image $ref is not on this host and could not be pulled. NOTHING was changed. The update upgraded the database's TimescaleDB extension, which the new image only can open — restore that image (docker/podman load, or a registry reachable from this host) and re-run the rollback."
+    return 1
+}
+
+# rollback_db_set_aside_datadir
+# Moves $DATA_DIR/postgres to postgres.pre-rollback-<UTC timestamp> so the
+# pre-update image initialises a fresh cluster the pre-update dump can be loaded
+# into. A same-filesystem rename: instant, and no second copy of the data. The old
+# directory is KEPT (never deleted here) — it is the only copy of anything written
+# since the dump, and of cluster-level state a per-database dump does not carry
+# (extra roles, postgresql.auto.conf). Sets ROLLBACK_ASIDE_DIR ("" if there was
+# nothing to move) so a later failure message can name it.
+ROLLBACK_ASIDE_DIR=""
+rollback_db_set_aside_datadir() {
+    local pgdata="${DATA_DIR:-$INSTALL_DIR/data-volumes}/postgres" aside
+    ROLLBACK_ASIDE_DIR=""
+    if [ ! -d "$pgdata" ]; then
+        log_warn "No database directory at $pgdata to set aside; the database will be initialised fresh."
+        return 0
+    fi
+    aside="$pgdata.pre-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+    if ! mv -- "$pgdata" "$aside"; then
+        log_error "Could not move $pgdata aside to $aside."
+        return 1
+    fi
+    # shellcheck disable=SC2034  # read by run_rollback in update.sh
+    ROLLBACK_ASIDE_DIR=$aside
+    log_warn "The database directory was set aside at $aside — the pre-update image cannot open it (its TimescaleDB extension was upgraded). Delete it once the rolled-back stack is confirmed good."
+    return 0
+}
+
+# rollback_schema_stub_begin / rollback_schema_stub_end
+# docker-compose.yml mounts ./database/schema-full.sql into the DB image's
+# initdb.d, so an EMPTY data directory is bootstrapped from it. On the fresh-cluster
+# rollback that file is the NEW release's (the bundle extracts over $INSTALL_DIR
+# before the snapshot is taken, so there is no old copy to restore) and the image
+# running it is the OLD one: a schema-full.sql using anything the old extension
+# lacks would abort the container before restore_db ever ran. restore_db drops and
+# reloads the whole public schema from the dump anyway, so the bootstrap is
+# replaced by a comment for the duration of the init and put back straight after.
+# _begin first undoes a stub an interrupted earlier run left behind.
+rollback_schema_stub_begin() {
+    local f="$INSTALL_DIR/database/schema-full.sql"
+    rollback_schema_stub_end
+    [ -f "$f" ] || return 0
+    cp -p "$f" "$f.rollback-hold" || return 1
+    printf -- '-- rollback: the schema is loaded from the pre-update dump, not from here\n' > "$f"
+}
+rollback_schema_stub_end() {
+    local f="$INSTALL_DIR/database/schema-full.sql"
+    if [ -f "$f.rollback-hold" ]; then
+        mv -f "$f.rollback-hold" "$f"
+    fi
+    return 0
 }
 
 # list_snapshots : print snapshot tags one per line, oldest version first.

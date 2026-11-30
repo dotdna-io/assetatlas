@@ -80,7 +80,7 @@ services:
     # `redis:7.4-alpine` answers to `docker.io/library/redis:7.4-alpine`), and so
     # does `podman load`, which is how an air-gapped host's storage names them.
     # Shortening these back breaks rootless Podman installs.
-    image: ${DB_IMAGE:-docker.io/timescale/timescaledb:2.17.2-pg16}
+    image: ${DB_IMAGE:-docker.io/timescale/timescaledb:2.32.1-pg16}
     container_name: assetatlas-db
     restart: unless-stopped
     logging: *default-logging

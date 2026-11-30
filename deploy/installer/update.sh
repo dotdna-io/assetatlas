@@ -120,6 +120,8 @@ source "$LIB_DIR/preflight.sh"
 source "$LIB_DIR/backup.sh"
 # shellcheck source=../lib/rollback.sh
 source "$LIB_DIR/rollback.sh"
+# shellcheck source=../lib/db_extension.sh
+source "$LIB_DIR/db_extension.sh"
 # shellcheck source=../lib/health.sh
 source "$LIB_DIR/health.sh"
 # shellcheck source=../lib/migrate.sh
@@ -269,7 +271,21 @@ HEALTH_URL="https://localhost:${HTTPS_PORT:-8443}/api/health/live"
 # the rollback that faithfully restored it (#1211).
 run_rollback() {
     local tag=$1 backup_file=$2 expected_version=$3
-    local overlay_args=() rollback_issues=() up_rc=0 restored_version=""
+    local overlay_args=() rollback_issues=() up_rc=0 restored_version="" fresh_cluster=0 db_wait_rc=0 db_wait=60
+
+    # The update that took this snapshot upgraded the database's TimescaleDB
+    # extension (db_extension.sh), which is ONE-WAY: the pre-update DB image cannot
+    # open that data directory at all, so restore_db could not even run its DROP.
+    # The database is instead rebuilt on a fresh cluster under the pre-update image
+    # (below), which needs that image — so find out it is there BEFORE the stack is
+    # torn down or anything is moved, while a refusal still changes nothing.
+    if rollback_db_needs_fresh_cluster "$tag"; then
+        fresh_cluster=1
+        db_wait=180
+        log_warn "Snapshot $tag includes a TimescaleDB extension upgrade: the database will be rebuilt on a fresh cluster from the pre-update dump."
+        rollback_db_image_preflight "$tag" \
+            || die "ROLLBACK NOT STARTED: the pre-update database image is unavailable (see above). Nothing was stopped, moved or restored; the stack is exactly as the failed update left it."
+    fi
 
     # Overlay args on the `down`, computed HERE — before the snapshot overwrites
     # .env/.install-state — so it takes down exactly what is running now.
@@ -295,10 +311,33 @@ run_rollback() {
         log_warn "Snapshot $tag predates overlay snapshotting: the restored base compose is paired with the CURRENT docker-compose.monitoring.yml (a combination neither release was tested with). If monitoring misbehaves after this rollback, re-run the installer to regenerate the overlay."
     fi
 
+    # Fresh-cluster rollback: set the post-upgrade data directory aside so the
+    # pre-update image (the restored compose names it) initialises an empty one.
+    # The directory is kept, never deleted; every die below names it.
+    if [ "$fresh_cluster" = "1" ]; then
+        rollback_db_set_aside_datadir \
+            || die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), but the database directory could not be set aside, so nothing was restored into the database and the stack is DOWN; the post-update database directory is still in place. Inspect the mv error above, fix it, and re-run '$INSTALL_DIR/installer/update.sh --rollback $tag'."
+        rollback_schema_stub_begin \
+            || log_warn "Could not stub schema-full.sql for the fresh cluster; it will be initialised from the release's copy."
+    fi
+
     # Bring the db only back up so we can restore into it.
     $COMPOSE_CMD -f "$COMPOSE_FILE" up -d timescaledb \
         || log_warn "compose up -d timescaledb returned non-zero; probing the database anyway."
-    wait_for_db 60 || die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), but the database never came back, so the DB restore never ran and the stack is DOWN. Inspect: $COMPOSE_CMD -f $COMPOSE_FILE logs timescaledb"
+    # Captured, not `||`-chained to a die: the stub put on schema-full.sql above
+    # has to come off again whether or not the database came up.
+    wait_for_db "$db_wait" || db_wait_rc=$?
+    if [ "$fresh_cluster" = "1" ]; then
+        # A fresh data directory is initialised under a temporary socket-only
+        # server that wait_for_db already accepts; wait for the real one.
+        if [ "$db_wait_rc" -eq 0 ]; then
+            wait_for_db_final_server 120 || db_wait_rc=$?
+        fi
+        rollback_schema_stub_end
+    fi
+    if [ "$db_wait_rc" -ne 0 ]; then
+        die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), but the database never came back, so the DB restore never ran and the stack is DOWN.${ROLLBACK_ASIDE_DIR:+ The post-update database directory was set aside at $ROLLBACK_ASIDE_DIR (move it back to ${DATA_DIR:-$INSTALL_DIR/data-volumes}/postgres, with the new database image, to recover it).} Inspect: $COMPOSE_CMD -f $COMPOSE_FILE logs timescaledb"
+    fi
 
     # The DB restore REPORTS failure (a non-zero return) rather than dying
     # (#1212) — so this is the one miss the body can ACT on rather than merely
@@ -318,7 +357,7 @@ run_rollback() {
     # migration 142 (#1196): it aborts on the post-data matview REFRESH with the
     # schema, data and COPYs already back, leaving only the matviews unpopulated.
     if ! restore_db "$backup_file"; then
-        die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), but the DB restore from $backup_file FAILED (see the restore error above): if the schema drop itself failed the DB is UNTOUCHED — still the post-update one; otherwise it holds exactly what the dump loaded before the error, which for a pre-migration-142 dump is everything but the matview refresh (#1196). The stack was deliberately NOT brought back up: nothing beyond the database container was started again, so nothing can write into a half-restored schema — the container, image-tag and system_info checks were skipped because they could only have described a stack that must not serve. (The teardown at the top of this rollback is best-effort — it only warns — so confirm with the ps below that no api/ui/mcp/scheduler/nginx container survived it, and stop any that did.) To finish, do NOT simply re-run this rollback against the same dump: it DROPs the public schema again before it reloads, so a database you repair in the meantime would be lost, and the known causes (a pre-142 dump, a truncated one) fail identically on every attempt. Either put a dump that restores at $backup_file and re-run '$INSTALL_DIR/installer/update.sh --rollback $tag', or — if the database as it stands is acceptable — bring the stack up yourself with 'assetatlas start' (it re-applies the monitoring overlay if this install uses one) and check it. Inspect: $COMPOSE_CMD -f $COMPOSE_FILE ps; $COMPOSE_CMD -f $COMPOSE_FILE logs timescaledb"
+        die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), but the DB restore from $backup_file FAILED (see the restore error above): if the schema drop itself failed the DB is UNTOUCHED — still the post-update one; otherwise it holds exactly what the dump loaded before the error, which for a pre-migration-142 dump is everything but the matview refresh (#1196). The stack was deliberately NOT brought back up: nothing beyond the database container was started again, so nothing can write into a half-restored schema — the container, image-tag and system_info checks were skipped because they could only have described a stack that must not serve. (The teardown at the top of this rollback is best-effort — it only warns — so confirm with the ps below that no api/ui/mcp/scheduler/nginx container survived it, and stop any that did.) To finish, do NOT simply re-run this rollback against the same dump: it DROPs the public schema again before it reloads, so a database you repair in the meantime would be lost, and the known causes (a pre-142 dump, a truncated one) fail identically on every attempt. Either put a dump that restores at $backup_file and re-run '$INSTALL_DIR/installer/update.sh --rollback $tag', or — if the database as it stands is acceptable — bring the stack up yourself with 'assetatlas start' (it re-applies the monitoring overlay if this install uses one) and check it. ${ROLLBACK_ASIDE_DIR:+ The post-update database directory is set aside at $ROLLBACK_ASIDE_DIR (the pre-update image cannot open it; the new database image can).} Inspect: $COMPOSE_CMD -f $COMPOSE_FILE ps; $COMPOSE_CMD -f $COMPOSE_FILE logs timescaledb"
     fi
 
     # Re-read the overlay args AFTER the snapshot landed: the restored
@@ -372,7 +411,7 @@ run_rollback() {
     # "DB restored from" is unconditional now: the only path that reaches this
     # line is one where restore_db succeeded — a failed restore died above.
     if [ "${#rollback_issues[@]}" -gt 0 ]; then
-        die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), DB restored from $backup_file, but the restore did not fully verify: ${rollback_issues[*]}. Inspect: $COMPOSE_CMD -f $COMPOSE_FILE ps; $COMPOSE_CMD -f $COMPOSE_FILE logs"
+        die "ROLLBACK INCOMPLETE. State: snapshot $tag restored (config/compose/.install-state from snapshots/$tag), DB restored from $backup_file, but the restore did not fully verify: ${rollback_issues[*]}.${ROLLBACK_ASIDE_DIR:+ The post-update database directory is set aside at $ROLLBACK_ASIDE_DIR.} Inspect: $COMPOSE_CMD -f $COMPOSE_FILE ps; $COMPOSE_CMD -f $COMPOSE_FILE logs"
     fi
     # Deliberately does not claim the image tags: the image check above passes
     # when every image was skipped (online pins are never retagged), and it logs
@@ -751,14 +790,33 @@ fi
 # block below.
 UPDATE_FAILURE=""
 UP_RC=0
-$COMPOSE_CMD -f "$COMPOSE_FILE" "${OVERLAY_ARGS[@]}" up -d --remove-orphans || UP_RC=$?
-if [ "$UP_RC" != "0" ]; then
-    UPDATE_FAILURE="Starting the new stack FAILED (compose up -d exited $UP_RC): a service did not start, or a service_healthy dependency never went healthy."
+DB_UP_RC=0
+
+# The database comes up ALONE first, on the new image, and has its TimescaleDB
+# extension updated BEFORE any app container exists. `ALTER EXTENSION timescaledb
+# UPDATE` has to be the first statement of a fresh session, and an app container
+# that connected earlier keeps the old library loaded in its pooled connections
+# until it is restarted — so the order is the requirement, not a nicety (see
+# db_extension.sh). Every failure here takes the SAME rollback block as the
+# `compose up -d` and health-window failures below; none of them dies on its own.
+warn_if_db_image_pinned "$COMPOSE_FILE"
+$COMPOSE_CMD -f "$COMPOSE_FILE" "${OVERLAY_ARGS[@]}" up -d timescaledb || DB_UP_RC=$?
+if [ "$DB_UP_RC" != "0" ]; then
+    UPDATE_FAILURE="Starting the database FAILED (compose up -d timescaledb exited $DB_UP_RC)."
+elif ! wait_for_db 120; then
+    UPDATE_FAILURE="The database did not become ready on the new image."
+elif ! timescaledb_update_extensions "$SNAPSHOT_DIR/$TARGET_VERSION/$DB_EXT_MARKER_NAME"; then
+    UPDATE_FAILURE="Updating the TimescaleDB extension FAILED."
 else
-    # 7. Health window
-    log_info "Entering health-check window..."
-    if ! wait_for_health "$HEALTH_URL" 60 || ! wait_for_all_containers_healthy 90; then
-        UPDATE_FAILURE="Health check FAILED within window."
+    $COMPOSE_CMD -f "$COMPOSE_FILE" "${OVERLAY_ARGS[@]}" up -d --remove-orphans || UP_RC=$?
+    if [ "$UP_RC" != "0" ]; then
+        UPDATE_FAILURE="Starting the new stack FAILED (compose up -d exited $UP_RC): a service did not start, or a service_healthy dependency never went healthy."
+    else
+        # 7. Health window
+        log_info "Entering health-check window..."
+        if ! wait_for_health "$HEALTH_URL" 60 || ! wait_for_all_containers_healthy 90; then
+            UPDATE_FAILURE="Health check FAILED within window."
+        fi
     fi
 fi
 
