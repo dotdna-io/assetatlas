@@ -8,6 +8,11 @@ number within that week. See [CONTRIBUTING.md](CONTRIBUTING.md#versioning).
 Release notes for each version are also on the
 [Releases](https://github.com/dotdna-io/assetatlas/releases) page.
 
+## 2026.49.2 — 2026-12-01
+
+### Fixed
+- The transformation builder in the data source wizard now opens as a full dialog over the page, instead of being clipped inside the Transformations section.
+
 ## 2026.49.1 — 2026-11-30
 
 ### Improved

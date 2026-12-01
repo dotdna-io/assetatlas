@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useState, useMemo, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui/Button';
 import { DeleteIconButton } from '@/components/ui/IconButton';
 import { getNestedValue } from '@/pages/integrations/integration-utils';
@@ -376,7 +377,10 @@ function TransformBuilder({
     return () => document.removeEventListener('keydown', handleKey);
   }, [onCancel]);
 
-  return (
+  // Portal to <body>: the wizard's section card has `backdrop-filter` (via
+  // glossyCard) and `overflow: hidden`, which would make it the containing
+  // block for this `position: fixed` overlay and clip the dialog to the card.
+  return createPortal(
     <div className={styles.overlay} ref={overlayRef} onClick={e => { if (e.target === overlayRef.current) onCancel(); }}>
       <div className={styles.modal} role="dialog" aria-modal="true" aria-labelledby="transform-builder-title">
         <div className={styles.modalHeader}>
@@ -497,7 +501,8 @@ function TransformBuilder({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
