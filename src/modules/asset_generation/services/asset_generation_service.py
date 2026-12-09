@@ -246,6 +246,16 @@ class AssetGenerationService:
                 new_mappings, use_uuid=self.use_uuid
             )
             logger.info(f"  ✓ Saved {mappings_saved} asset ID mappings")
+            # A root asset id is never saved, so an older row for it would
+            # outlive this run and could point back into its own group.
+            stale_roots = self.mapping_repo.delete_mappings(
+                sorted(self.identifier.get_root_asset_ids())
+            )
+            if stale_roots:
+                logger.warning(
+                    f"  Removed {stale_roots} stale mappings whose component "
+                    f"is now a root asset id"
+                )
 
             # 3. Save provider data
             providers_saved = 0

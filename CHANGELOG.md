@@ -8,6 +8,17 @@ number within that week. See [CONTRIBUTING.md](CONTRIBUTING.md#versioning).
 Release notes for each version are also on the
 [Releases](https://github.com/dotdna-io/assetatlas/releases) page.
 
+## 2026.50.1 — 2026-12-09
+
+### Fixed
+- Asset generation no longer fails at the identity-mapping step with a
+  "maximum recursion depth exceeded" error when two stored asset identities
+  point at each other; such entries are now repaired automatically when the
+  run starts.
+- Asset generation no longer leaves behind outdated identity mappings for an
+  asset that becomes the surviving record of a merge, which is the condition
+  that caused the failure above.
+
 ## 2026.49.2 — 2026-12-01
 
 ### Fixed

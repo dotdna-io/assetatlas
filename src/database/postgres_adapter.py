@@ -219,6 +219,32 @@ class PostgreSQLAdapter:
             logger.error(f"Error bulk setting asset ID mappings: {e}")
             raise
 
+    def delete_asset_id_mappings(self, components: List[str]) -> int:
+        """
+        Delete the mappings of the given components.
+
+        Args:
+            components: Component identifiers
+
+        Returns:
+            Number of mappings deleted
+        """
+        if not components:
+            return 0
+
+        query = "DELETE FROM asset_id_mappings WHERE component = ANY(%s)"
+
+        try:
+            with self.conn_manager.get_cursor() as (cursor, conn):
+                cursor.execute(query, (list(components),))
+                count = cursor.rowcount
+                self.conn_manager.commit_unless_scoped(conn)
+                return count
+
+        except Exception as e:
+            logger.error(f"Error deleting asset ID mappings: {e}")
+            raise
+
     def get_all_asset_id_mappings(self) -> Dict[str, UUID]:
         """
         Get all asset ID mappings.

@@ -99,9 +99,21 @@ class UnionFind:
             # got random UUIDs that could lexicographically sort before existing asset IDs
             # Components should be explicitly added via group_components() or other methods
             raise KeyError(f"Component '{i_str}' not in UnionFind parent map")
-        if self.parent[i_str] != i_str:
-            self.parent[i_str] = self.find(self.parent[i_str])
-        return self.parent[i_str]
+        # Iterative, so a long chain of loaded mappings cannot hit the
+        # recursion limit. load_from_mapping breaks stored cycles; the step
+        # bound turns any cycle created in memory into an error, not a hang.
+        root = i_str
+        steps = 0
+        while self.parent[root] != root:
+            root = self.parent[root]
+            steps += 1
+            if steps > len(self.parent):
+                raise ValueError(
+                    f"Cycle in UnionFind parent map reached from '{i_str}'"
+                )
+        while i_str != root:
+            self.parent[i_str], i_str = root, self.parent[i_str]
+        return root
 
     def union(self, i: str, j: str) -> bool:
         """
@@ -197,9 +209,44 @@ class UnionFind:
                 self.rank[asset_id] = 0
                 added_asset_ids += 1
 
+        self._break_cycles()
+
         logger.info(f"Loaded {len(string_mapping)} mappings into UnionFind ({len(unique_asset_ids)} unique assets)")
         if added_asset_ids > 0:
             logger.info(f"Added {added_asset_ids} asset IDs as self-referential entries for UnionFind integrity")
+
+    def _break_cycles(self) -> None:
+        """
+        Make every cycle in the loaded parent map a tree.
+
+        Stored mappings can hold a cycle (component A -> asset B and
+        component B -> asset A, both asset ids persisted as components),
+        which would make find() loop forever. Each cycle's members are one
+        group, so the lexicographically smallest member becomes its root —
+        the same tiebreaker union() uses.
+        """
+        done: Set[str] = set()
+        for start in self.parent:
+            if start in done:
+                continue
+            path: Dict[str, int] = {}
+            node = start
+            while node not in done and node not in path:
+                path[node] = len(path)
+                parent = self.parent[node]
+                if parent == node:
+                    break
+                node = parent
+            else:
+                if node in path:
+                    cycle = list(path)[path[node]:]
+                    root = min(cycle)
+                    self.parent[root] = root
+                    logger.warning(
+                        "Mapping hygiene: broke a cycle in stored asset id "
+                        "mappings %s; root %s", cycle, root,
+                    )
+            done.update(path)
 
     def get_mapping(self) -> Dict[str, str]:
         """Get the complete component -> asset_id mapping."""
@@ -500,6 +547,21 @@ class AssetIdentifier:
             )
 
         return filtered_mappings
+
+    def get_root_asset_ids(self) -> Set[str]:
+        """
+        Asset ids that are group roots this run — the self-referential UUID
+        entries get_all_mappings() leaves out.
+
+        A stored row for one of them is stale by definition (this run made
+        it a root) and must be deleted on persist: left in place it can
+        point back into its own group and close a cycle.
+        """
+        self.union_find.get_mapping()
+        return {
+            c for c, p in self.union_find.parent.items()
+            if c == p and _UUID_PATTERN.match(c)
+        }
 
     def get_asset_groups(self) -> Dict[str, Set[str]]:
         """Get all assets with their components."""

@@ -9,7 +9,7 @@ This module is responsible for:
 """
 
 import logging
-from typing import Dict
+from typing import Dict, List
 from uuid import UUID
 
 from src.database.postgres_adapter import PostgreSQLAdapter
@@ -200,6 +200,17 @@ class MappingRepository:
         )
 
         return count
+
+    def delete_mappings(self, components: List[str]) -> int:
+        """
+        Delete the mappings of the given components.
+
+        Returns:
+            Number of mappings deleted
+        """
+        if not components:
+            return 0
+        return self.db.delete_asset_id_mappings(components)
 
     def get_mapping(self, component: str) -> UUID:
         """
